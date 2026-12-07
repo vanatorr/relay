@@ -964,6 +964,8 @@ class Recorder:
         self.mode = None
         self.chunks = []
         self.dev = None
+        self.ended = 0.0  # when the previous recording stopped
+        self.take = (0.0, 0.0, 999.0)  # last recording: seconds, raw peak, gap since the one before
 
     def start(self, mode):
         speaker.hush()  # barge-in: talking cuts speech off, but queued updates are kept
@@ -1003,6 +1005,8 @@ class Recorder:
         earcon("end")
         pcm = np.frombuffer(b"".join(self.chunks), dtype=np.int16).astype(np.float32) / 32768.0
         peak = float(np.abs(pcm).max()) if len(pcm) else 0.0
+        self.take = (len(pcm) / 16000, peak, self.started - self.ended if self.ended else 999.0)
+        self.ended = time.time()
         log(f"recorded {len(pcm) / 16000:.1f}s, peak {peak:.3f}")
         if peak < 0.005:
             log("the mic is silent: set \"mic\" in config.json to a microphone that works")
@@ -1456,9 +1460,26 @@ def held_target(text):
     return s
 
 
-def handle_talk(text):
+MISS_MIN_SEC = 1.5     # shorter than this is a tap, not an attempt to speak
+MISS_MIN_PEAK = 0.02   # raw level below this is room noise
+MISS_AFTER_SEC = 10.0  # a take started this soon after the previous one is a stray re-press
+
+
+def worth_saying_missed(take):
+    """Say "I didn't catch that" for an empty transcript only when it was a real attempt to talk:
+    long enough, loud enough, and not a stray press right after the previous message."""
+    if not take:
+        return True
+    secs, peak, gap = take
+    return secs >= MISS_MIN_SEC and peak >= MISS_MIN_PEAK and gap >= MISS_AFTER_SEC
+
+
+def handle_talk(text, take=None):
     if not text:
-        speaker.say("I didn't catch that.")
+        if worth_saying_missed(take):
+            speaker.say("I didn't catch that.")
+        else:
+            log("nothing heard (%.1fs, peak %.3f, %.1fs after the last take), not said" % take)
         return
     log("heard:", text)
     if STOP_RE.match(text):
@@ -1547,7 +1568,7 @@ def on_hotkey(name):
     if name in ("talk", "dictate"):
         if recorder.active:
             pcm, mode = recorder.stop()
-            threading.Thread(target=process_audio, args=(pcm, mode), daemon=True).start()
+            threading.Thread(target=process_audio, args=(pcm, mode, recorder.take), daemon=True).start()
         else:
             cancel.set()  # pressing talk during the cancel window cancels the send
             recorder.start(name)
@@ -1563,7 +1584,7 @@ def on_hotkey(name):
         log("muted" if speaker.muted else "unmuted")
 
 
-def process_audio(pcm, mode):
+def process_audio(pcm, mode, take=None):
     try:
         text = transcribe(pcm)
         if mode == "dictate":
@@ -1571,7 +1592,7 @@ def process_audio(pcm, mode):
                 paste_text(text, press_enter=False)
                 log("dictated:", text)
         else:
-            handle_talk(text)
+            handle_talk(text, take)
     except Exception:
         log("audio error", traceback.format_exc())
 
