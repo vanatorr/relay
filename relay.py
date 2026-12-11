@@ -1635,6 +1635,85 @@ def answer_locally(text):
     return False
 
 
+DELIVERY_CONFIRM_SEC = 10.0
+
+
+def transcript_path(session):
+    """The session's transcript file, where the Claude app records every message it receives."""
+    sid = session.get("id") or ""
+    if not re.fullmatch(r"[0-9a-f-]{36}", sid):
+        return None  # projects and unknown sessions have none
+    hits = glob.glob(os.path.join(os.path.expanduser("~"), ".claude", "projects", "*", sid + ".jsonl"))
+    return hits[0] if hits else None
+
+
+def transcript_mark(session):
+    """(path, size) before sending, so only lines written after the send are searched."""
+    path = transcript_path(session)
+    try:
+        return (path, os.path.getsize(path)) if path else (None, 0)
+    except OSError:
+        return (path, 0)
+
+
+def _words(t):
+    return re.sub(r"\W+", " ", t or "").lower().split()
+
+
+def message_arrived(path, start, text):
+    """True if the sent text was written to the transcript after start: as a user message (idle
+    session) or as a queued one (busy session)."""
+    want = " ".join(_words(text)[:8])
+    try:
+        with open(path, "rb") as f:
+            f.seek(start)
+            new = f.read().decode("utf-8", "replace")
+    except OSError:
+        return False
+    for line in new.splitlines():
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(ev, dict):
+            continue
+        if ev.get("type") == "queue-operation" and ev.get("operation") == "enqueue":
+            c = ev.get("content")  # a busy session queues the message: written at once, read after its step
+        elif ev.get("type") == "user":
+            c = (ev.get("message") or {}).get("content")
+        else:
+            continue
+        if isinstance(c, list):
+            c = " ".join(p.get("text", "") for p in c if isinstance(p, dict) and p.get("type") == "text")
+        if isinstance(c, str) and want and want in " ".join(_words(c)):
+            return True
+    return False
+
+
+def confirm_delivery(session, text, mark, timeout=None):
+    """Say "Passed on." only once the message is in the session's transcript. If it never shows up,
+    say so and hold the message, so saying the session's name sends it again."""
+    path, start = mark
+    if not path:
+        acknowledge()  # a project chat keeps no local transcript: the send is all we can check
+        return True
+    end = time.time() + (DELIVERY_CONFIRM_SEC if timeout is None else timeout)
+    while time.time() < end:
+        if message_arrived(path, start, text):
+            log("delivery confirmed:", session["name"])
+            acknowledge()
+            return True
+        time.sleep(0.3)
+    log("delivery NOT confirmed:", session["name"], "|", text[:80])
+    with state_lock:
+        state["held"] = (text, time.time())
+    lang = state["lang"]
+    name = short_name(session)
+    speaker.say(f"Ce message n'est pas arrivé à {name}. Dis son nom pour le renvoyer." if lang == "fr" else
+                f"That didn't reach {name}. Say its name to send it again.", keep=False)
+    return False
+
+
 def acknowledge():
     if CFG.get("ack_after_send", True):
         speaker.say(ACKS.get(state["lang"], ACKS["en"]), keep=False)
@@ -1756,18 +1835,19 @@ def handle_talk(text, take=None):
     if target is None:
         # Unnamed: the session you're looking at, else the one you attached to or last sent to.
         # Never the one that spoke last: that silently sent messages to the wrong chat.
-        if claude_in_front():
+        in_front = claude_in_front()
+        with state_lock:
+            shown = state.get("shown")
+            hid = (shown if in_front else None) or state["attached"] or state.get("last_sent")
+        target = session_by_id(hid) if hid else None
+        if in_front and not target:
+            # Relay never opened a chat itself, so it cannot know which one is on screen: type into it.
             speaker.drop_held()  # the line you talked over is the one you just answered
             paste_text(text, press_enter=True)
-            with state_lock:
-                if state.get("shown"):
-                    state["last_sent"] = state["shown"]  # so the fallback works when Claude is not in front
-            log("sent to on-screen session |", text)
-            acknowledge()
+            log("sent to on-screen session (not confirmed) |", text)
             return
-        with state_lock:
-            hid = state["attached"] or state.get("last_sent")
-        target = session_by_id(hid) if hid else None
+        # The chat Relay showed (auto switch or last send) is reopened by its link rather than typed into
+        # blind: focus inside the Claude window may have moved while you were talking.
     if not target or not target["host"]:
         with state_lock:
             state["held"] = (text, time.time())
@@ -1785,8 +1865,9 @@ def handle_talk(text, take=None):
     if cancel.wait(CFG.get("cancel_window_sec", 0.6)):
         speaker.say("Cancelled.")
         return
+    mark = transcript_mark(target)
     deliver(target, body)
-    acknowledge()
+    threading.Thread(target=confirm_delivery, args=(target, body, mark), daemon=True).start()
 
 
 cancel = threading.Event()
