@@ -908,7 +908,8 @@ def handle_event(ev):
             already = state["spoken_recap"].pop(sid, False)
         if already:
             return  # the wrap_up recap was already spoken this turn
-        text = first_sentences(ev.get("last_assistant_message") or "")
+        text = first_sentences(ev.get("last_assistant_message") or "",
+                               int(CFG.get("max_sentences", 2)), int(CFG.get("max_chars", 300)))
         if text:
             announce(sid, cwd, text)
         return
