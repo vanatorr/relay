@@ -165,18 +165,67 @@ def test_quiet_take_text_is_phantom(env):
     assert said == [] and sent == []
 
 
-def test_real_message_is_sent_and_acknowledged(env):
+def test_unknown_on_screen_chat_is_typed_into_without_ack(env):
     said, sent = env
     relay.handle_talk("Go ahead and commit it.", take=(2.0, 0.4, 30.0))
-    assert len(sent) == 1 and said == ["Passed on."]
+    assert len(sent) == 1 and said == []
 
 
-def test_ack_in_french(env):
+def test_shown_chat_gets_a_real_delivery_not_a_blind_paste(env, monkeypatch):
+    said, sent = env
+    pasted, confirms = [], []
+    monkeypatch.setattr(relay, "paste_text", lambda *a, **k: pasted.append(a))
+    monkeypatch.setattr(relay, "cancel", type("C", (), {"clear": lambda s: None, "wait": lambda s, t: False})())
+    monkeypatch.setattr(relay.winsound, "Beep", lambda *a: None)
+    monkeypatch.setattr(relay.speaker, "say_now", lambda t: said.append(t))
+    monkeypatch.setattr(relay, "confirm_delivery", lambda *a: confirms.append(a))
+    monkeypatch.setattr(relay.threading, "Thread", lambda target, args, daemon: type("T", (), {"start": lambda s: target(*args)})())
+    relay.state["shown"] = "h2"  # Relay auto switched to Relay's chat
+    relay.handle_talk("So here's the thing about the day count.", take=(20.0, 0.4, 30.0))
+    assert pasted == [] and len(sent) == 1 and sent[0][0]["host"] == "h2"
+    assert len(confirms) == 1 and relay.state["last_sent"] == "h2"
+
+
+def _transcript(tmp_path, lines):
+    p = tmp_path / "t.jsonl"
+    p.write_text("".join(__import__("json").dumps(l) + "\n" for l in lines), encoding="utf-8")
+    return str(p)
+
+
+def test_confirm_delivery_acks_only_when_message_arrives(env, tmp_path):
+    said, sent = env
+    old = {"type": "user", "message": {"role": "user", "content": "So here's the thing about the day count."}}
+    path = _transcript(tmp_path, [old])
+    start = __import__("os").path.getsize(path)
+    s = {"id": "x", "host": "h2", "name": "Advisor fable"}
+    # The same text earlier in the file does not count: only lines written after the send.
+    assert relay.confirm_delivery(s, "So here's the thing about the day count.", (path, start), timeout=0.4) is False
+    assert "didn't reach Advisor fable" in said[-1] and relay.state["held"][0].startswith("So here")
+    with open(path, "a", encoding="utf-8") as f:
+        f.write(__import__("json").dumps({"type": "user", "message": {"role": "user", "content": [
+            {"type": "text", "text": "So here’s the thing about the day count. More words."}]}}) + "\n")
+    said.clear()
+    assert relay.confirm_delivery(s, "So here's the thing about the day count.", (path, start), timeout=1) is True
+    assert said == ["Passed on."]
+
+
+def test_confirm_delivery_in_french(env, tmp_path):
     said, sent = env
     relay.state["lang"] = "fr"
-    relay._model["lang"] = ("fr", 0.99)
-    relay.handle_talk("Vas-y, tu peux pousser le code.", take=(2.0, 0.4, 30.0))
-    assert said == ["C'est transmis."]
+    path = _transcript(tmp_path, [])
+    relay.confirm_delivery({"id": "x", "host": "h2", "name": "Relay"}, "Vas-y, pousse le code.", (path, 0), timeout=0.6)
+    assert said[-1].startswith("Ce message n'est pas arrivé")
+    with open(path, "a", encoding="utf-8") as f:
+        f.write(__import__("json").dumps({"type": "user", "message": {"content": "Vas-y, pousse le code."}}) + "\n")
+    assert relay.confirm_delivery({"id": "x", "host": "h2", "name": "Relay"}, "Vas-y, pousse le code.", (path, 0), timeout=1)
+    assert said[-1] == "C'est transmis."
+
+
+def test_project_chat_has_no_transcript_and_is_acked(env):
+    said, sent = env
+    assert relay.transcript_path({"id": "project:chan_abc"}) is None
+    assert relay.confirm_delivery({"id": "project:chan_abc", "name": "p"}, "hi", (None, 0)) is True
+    assert said == ["Passed on."]
 
 
 def test_short_french_line_uses_french_voice_when_talking_french():
@@ -221,3 +270,12 @@ def test_summary_that_stalls_falls_back(monkeypatch):
     events.put((1, delta))  # one token, then nothing
     got = []
     assert b.ask("q", "c", got.append, quiet=True) is False and got == []
+
+
+def test_queued_message_in_busy_session_counts(env, tmp_path):
+    said, sent = env
+    path = _transcript(tmp_path, [{"type": "queue-operation", "operation": "enqueue",
+                                   "content": "Relay delivery test, please ignore this line."}])
+    assert relay.confirm_delivery({"id": "x", "host": "h", "name": "R"}, "Relay delivery test, please ignore this line.",
+                                  (path, 0), timeout=1)
+    assert said == ["Passed on."]
