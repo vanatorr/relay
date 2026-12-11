@@ -70,6 +70,10 @@ What you can say:
 - **"Relay, what is blocking the release?"** (also "Hey Relay", "brain, ...") asks a small Claude Haiku process started by Relay through your own `claude` login, with no tools. Set `brain_enabled` to false to turn it off; it is off automatically if `claude` is not on PATH. It sees only session names, status and the last spoken lines.
 - If Relay asks who to send a message to, it holds the message for a minute: say the session name, or "tell payments fix", to send it.
 - **"List sessions"** reads out what is open. **"Be quiet"** stops speech.
+- **"Repeat that"**, **"what did it say?"** and **"tell me the report"** (also in French: "répète", "qu'est-ce qu'il a dit", "donne-moi les détails") are answered by Relay: the last thing it said, the latest reply's summary, or a longer walk through that reply. Only whole short phrases count; anything longer is sent as usual.
+- **"Talk to me in French"** or **"parle-moi en anglais"** switches the language Relay speaks. It also follows the language you speak when Whisper is confident.
+
+Each session reply is spoken as a short summary in full sentences, made by a second warm Haiku process (`summarize_replies`). Short replies are spoken as written. After a message is sent Relay says "Passed on." Subtitle credits that Whisper invents on silence ("Closed Captioning by ...", "Thanks for watching") and anything heard in a take that never rose above room noise are dropped, never sent.
 
 When the target changes, Relay says "To payments fix." first, so a wrong target is heard before it is sent, with a moment to cancel.
 
@@ -91,6 +95,10 @@ Put only what you want to change in `config.json` next to `relay.py`. Defaults a
 | `mic` | Part of your microphone's name. Quiet mics are boosted automatically. |
 | `whisper_model` | Default `large-v3-turbo`. Use `small` on slower PCs. |
 | `whisper_language` | `null` detects the language each time. `"en"` or `"fr"` locks it. |
+| `summarize_replies` | `true` by default: speak a Haiku summary of long replies. `false` speaks the first `max_sentences` sentences (default 10), up to `max_chars` characters (default 1500). |
+| `speak_language` | Language Relay starts in, `"en"` or `"fr"`. |
+| `ack_after_send` | `true` by default: say "Passed on." after a message is sent. |
+| `max_record_sec` | A recording left open longer than this (default 180) is dropped, so a stray press never holds updates back. |
 | `speak_when_claude_focused` | `true` by default. `false` plays a chime instead while the Claude window is in front. |
 | `cancel_window_sec` | How long you have to cancel before a message sends. |
 | `hotkeys` | Any key, or ctrl/alt/shift/win plus a key. |
