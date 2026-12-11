@@ -26,7 +26,7 @@ def env(monkeypatch):
     monkeypatch.setattr(relay, "log", lambda *a: None)
     for k in ("recaps", "replies", "spoken_recap"):
         relay.state[k].clear()
-    relay.state.update(last_speaker=None, attached=None, last_sent=None, lang="en")
+    relay.state.update(last_speaker=None, attached=None, last_sent=None, lang="en", lang_pinned=False)
     relay.speaker.last_said = None
     said = []
     monkeypatch.setattr(relay.speaker, "say", lambda text, **kw: said.append(text))
@@ -183,3 +183,41 @@ def test_short_french_line_uses_french_voice_when_talking_french():
     assert not relay.is_french("C'est transmis.")
     assert relay.is_french("C'est transmis.", lean_fr=True)
     assert not relay.is_french("Passed on, the build is ready.", lean_fr=True)
+
+
+def test_explicit_language_sticks(env):
+    relay.handle_talk("Talk to me in French.", take=(2.0, 0.4, 30.0))
+    relay._model["lang"] = ("en", 0.99)
+    relay.follow_language("okay now commit everything please")
+    assert relay.state["lang"] == "fr"
+    relay.handle_talk("Talk to me in English.", take=(2.0, 0.4, 30.0))
+    assert relay.state["lang"] == "en"
+
+
+@pytest.mark.parametrize("text", ["Change the link to www.tryolives.app please.", "Ajoute des sous-titres à la vidéo.",
+                                  "Add closed captioning by default to every reel.", "Thanks for watching the build for me."])
+def test_real_messages_mentioning_captions_are_sent(env, text):
+    said, sent = env
+    relay.handle_talk(text, take=(3.0, 0.4, 30.0))
+    assert len(sent) == 1
+
+
+def test_summary_that_stalls_falls_back(monkeypatch):
+    import queue as q
+    b = relay.Brain(which=lambda n: "claude", prompt="p")
+    events = q.Queue()
+
+    class P:
+        pid = 1
+        stdin = type("S", (), {"write": lambda self, x: None, "flush": lambda self: None})()
+        def poll(self):
+            return None
+
+    b.proc, b.events = P(), events
+    monkeypatch.setattr(b, "restart_async", lambda: None)
+    monkeypatch.setattr(relay, "BRAIN_TOTAL_SEC", 0.3)
+    delta = {"type": "stream_event", "event": {"type": "content_block_delta",
+                                               "delta": {"type": "text_delta", "text": "Half a sentence"}}}
+    events.put((1, delta))  # one token, then nothing
+    got = []
+    assert b.ask("q", "c", got.append, quiet=True) is False and got == []
