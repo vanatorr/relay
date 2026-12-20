@@ -59,6 +59,7 @@ Download `kokoro-v1.0.onnx` and `voices-v1.0.bin` from the [kokoro-onnx releases
 | Ctrl+Alt+D | Dictate into whatever app has focus, without sending. |
 | Ctrl+Alt+X | Stop speaking, or cancel a message before it sends. |
 | Ctrl+Alt+N | Mute or unmute. |
+| Ctrl+Alt+V | Voice mode on or off (hands-free; off until you switch it on in the config, see below). |
 
 What you can say:
 
@@ -76,6 +77,27 @@ What you can say:
 Each session reply is spoken as a short summary in full sentences, made by a second warm Haiku process (`summarize_replies`). Short replies are spoken as written. After a message is sent Relay says "Passed on." Subtitle credits that Whisper invents on silence ("Closed Captioning by ...", "Thanks for watching") and anything heard in a take that never rose above room noise are dropped, never sent.
 
 When the target changes, Relay says "To payments fix." first, so a wrong target is heard before it is sent, with a moment to cancel.
+
+### Voice mode (v0, off by default)
+
+Hands-free and interruptible, like the voice modes in Claude and ChatGPT. The microphone stays open while it is on, a voice detector (Silero, shipped with faster-whisper) hears when you speak, and Whisper only ever sees those spoken sentences.
+
+Turn it on in `config.json`, restart Relay, then press **Ctrl+Alt+V** (`hotkeys.voice`) or say "start listening". It is off at every start, and it stays off unless `voice_mode.enabled` is `true`:
+
+```json
+{ "voice_mode": { "enabled": true }, "fast_brain": "vertex" }
+```
+
+- **Interrupting.** Speak over Relay (about 300 ms of speech, `voice_mode.barge_min_ms`) and it stops at once. What it was saying and the other lines queued from that session are dropped, not read later (`barge_drops_queue`, also true for the talk keys). Say **"continue"**, "go on" or "carry on" within three minutes and it resumes with what you had not heard. A streaming answer is cancelled too.
+- **Turn-taking.** A sentence ends after about 800 ms of silence (`end_silence_ms`) and a short tick tells you it was heard. A sentence that trails off ("um", "and", "to", a comma) waits `hold_ms` (1 s) for the rest and is joined with it.
+- **What happens to what you say.** It goes through the same path as the talk keys. "Tell payments fix to commit" still sends to that session. Anything that names no session is a conversation with Relay (`voice_mode.unnamed_to`, `"brain"` by default; use `"session"` to send it to the session in front instead). The conversation remembers the last 10 exchanges and forgets them when you turn voice mode off.
+- **Suggestions are never sent on their own.** The brain may suggest a message ("ask payments fix to rerun the tests"). Relay reads it back and sends it only if your next whole utterance is "yes", spoken after the read-back finished, within 20 seconds. Anything else drops it.
+- **Stop listening.** Say "stop listening" or press the hotkey. A short chime plays each way.
+- **Speakers.** `voice_mode.headphones` is `true` by default. With speakers (`false`) a stricter gate applies while Relay talks (longer speech needed, `echo_barge_min_ms`, higher `echo_threshold`), and if `voice_mode.loopback` (or `dictate_loopback`) names your playback device, what Relay plays is compared with what the mic hears so its own voice is not taken for yours. Headphones are still the reliable way.
+- **Fast brain.** `fast_brain: "vertex"` makes spoken summaries and conversation answers come from a streaming Gemini Flash call on your own Vertex project (the base URL and `gcloud` come from your Codex `[model_providers.vertex]` entry unless you set `vertex.base_url` and `vertex.gcloud`). It signs in with `gcloud`; if it cannot, or a call fails, Relay says nothing about it and uses the warm Haiku processes (`"haiku"`, the default). `python fastbrain.py --measure` prints first-token and total time. If gcloud asks you to sign in again, run `gcloud auth application-default login` once.
+- **Log.** `relay.log` gets one `voice_mode` line per event: `barge` (onset to stop, stop to silent), `heard` (speech and transcription time), `turn` (end of your sentence to first audio, brain first token).
+
+Quiet the background agents too: `speak_replies_mode` is `"smart"` by default. A reply that follows another from the same session within `speak_min_gap_s` (60) is held back with a soft tick, kept for "report", and summed up in one line when the window closes. Replies that ask you something, need you, ask for approval, are blocked or report an error are always spoken, and so is anything right after you asked. `"all"` speaks every reply, `"off"` none. An empty file named `.quiet` next to `relay.py` silences all session replies at once.
 
 ### Settings (v0)
 
@@ -102,9 +124,16 @@ Put only what you want to change in `config.json` next to `relay.py`. Defaults a
 | `speak_when_claude_focused` | `true` by default. `false` plays a chime instead while the Claude window is in front. |
 | `cancel_window_sec` | How long you have to cancel before a message sends. |
 | `hotkeys` | Any key, or ctrl/alt/shift/win plus a key. |
+| `barge_drops_queue` | `true` by default: speaking over Relay drops the line it was saying and that session's queued lines (say "continue" to resume). `false` brings back the old behaviour of finishing the queue. |
+| `fast_brain`, `vertex` | `"haiku"` (default) or `"vertex"`. `vertex.models` (tried in order), `vertex.account` (a gcloud account), `vertex.first_token_timeout_sec`, `vertex.total_timeout_sec`. |
+| `voice_mode` | `enabled`, `headphones`, `barge_min_ms`, `end_silence_ms`, `hold_ms`, `vad_threshold`, `min_utterance_ms`, `loopback`, `unnamed_to`, `history_turns`, `tick`. Defaults and comments are in `config.example.json`. |
+| `speak_replies_mode`, `speak_min_gap_s` | How chatty replies are (see Voice mode): `"smart"`, `"all"` or `"off"`, and the gap in seconds. |
+| `whisper_device` | `"auto"` (GPU, else CPU), `"cuda"`, `"cpu"` or `"none"`. |
 | `cuda_dll_dir` | A folder with `cublas64_12.dll` and cuDNN 9, if Whisper cannot find your CUDA libraries. |
 
-To run it in the background use `.\start-relay.ps1`. To stop it, `.\stop-relay.ps1`.
+To run it in the background use `.\start-relay.ps1`. To stop it, `.\stop-relay.ps1`. A second copy on the same port exits at once instead of sharing it.
+
+For tests, a second instance: set `RELAY_PORT`, `RELAY_CONFIG` and `RELAY_LOG`. Such an instance (any one with `RELAY_PORT` or `RELAY_CONFIG` set) uses a silent fake audio sink, no microphone, no typing into Claude, no global hotkeys, no Claude processes and an empty sessions folder (`RELAY_CLAUDE_DIR`), and it refuses port 47811. `RELAY_REAL_AUDIO=1` restores real audio only. Run `pytest` from the repo: nothing it does can be heard.
 
 ## Relay v1 (preview)
 
@@ -192,7 +221,9 @@ Known gap: the Claude desktop app does not say which session is on screen, so v1
 ## Privacy and safety
 
 - **Local first.** Speech recognition (Whisper) and the default voice (Kokoro `bm_george`) run on your machine. The only network use is the one-time model download, plus any cloud voice (`edge`, `elevenlabs`) you choose to switch on. There is no telemetry.
-- **It only listens when you tell it to.** The microphone opens while you hold the talk key, or after the wake word if you turned that on.
+- **It only listens when you tell it to.** The microphone opens while you hold the talk key, or after the wake word if you turned that on. Voice mode keeps it open until you switch it off, so it is off at every start and needs `voice_mode.enabled`. In voice mode a detector on your PC listens for speech, only those sentences (plus 0.3 s before the first word) go to Whisper on your PC, and nothing is recorded to disk.
+- **The fast brain is the one thing that leaves your PC, and only if you turn it on.** With `fast_brain: "vertex"`, your question and the session names, their status and the last lines they spoke (secrets-looking strings removed, capped) go to the Vertex project you configured. Your gcloud token is never logged or sent anywhere else. With `"haiku"` the same text goes to the Claude CLI you already use.
+- **Suggestions are never sent without your yes.** The fast brain has no way to type into a session; at most it proposes a message, which is read back and sent only after a spoken "yes".
 - **Nothing on the network can type into a session.** Hooks send events to Relay on `127.0.0.1` with a per-run token. The message types are `event`, `say`, `status`, `ptt`, `mute` and `stop`. None delivers text. The hook gives up after about half a second, so it cannot slow Claude Code down.
 - **Session text is data.** What a session says is spoken or summarized, never acted on. In v1 the brain has no tools, and its suggestions need your spoken "yes".
 - **Logs are plain.** By default they record event types, session names and timings, not what you or the sessions said (`log.transcripts = false`).
