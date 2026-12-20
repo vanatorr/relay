@@ -69,8 +69,8 @@ except Exception:
     pass
 
 try:
-    # Codex has its own off-switch (.quiet-codex) so silencing Claude's replies (.quiet) does not mute Codex.
-    quiet = os.path.exists(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".quiet-codex"))
+    # Codex has its own off-switch (.quiet-codex) so silencing Claude's replies (.quiet) does not mute Codex; RELAY_QUIET=1 silences one run (agents driving codex exec).
+    quiet = os.path.exists(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".quiet-codex")) or bool(os.environ.get("RELAY_QUIET"))
     if (ev.get("hook_event_name") or "Stop") == "Stop" and not ev.get("stop_hook_active") and not quiet:
         cwd = ev.get("cwd") or ""
         folder = os.path.basename(cwd.rstrip("\\/")) or "session"
