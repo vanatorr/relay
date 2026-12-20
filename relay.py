@@ -6,6 +6,7 @@
   the text to a session by opening it in the Claude app and typing it as you would.
 """
 import ctypes
+import bisect
 import difflib
 import glob
 import json
@@ -23,6 +24,7 @@ import urllib.request
 import winsound
 from ctypes import wintypes
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Callable, NamedTuple, Optional
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -332,34 +334,54 @@ def find_session(query, deliverable=True):
 
 
 # --------------------------------------------------------------------------- speech out
+class Line(NamedTuple):
+    """One thing to say. tag marks Relay's own voice ("brain": a streamed answer) so a barge-in can drop
+    just that; after(cut) is called once the line has been spoken (cut=False) or cut or skipped."""
+    text: str
+    host: Optional[str]
+    t: float
+    keep: bool = True
+    tag: Optional[str] = None
+    after: Optional[Callable] = None
+
+
 class Speaker:
     def __init__(self):
         self.q = queue.Queue()
         self.stop_flag = threading.Event()
         self.speaking = threading.Event()
         self.muted = False
+        self.lock = threading.RLock()
         self.replay = self.current = None
-        self.current_host = self.replay_host = None
+        self.current_host = self.replay_host = self.current_tag = None
         self.replay_t = self.current_t = 0.0
         self.cutoff = {}
         self.finished = self.is_replay = False
         self.last_said = None  # the last update or answer spoken in full, for "repeat that"
         self.current_keep = True
+        self.progress = None  # sentences, synthesized ends and bytes played of the line being spoken
+        self.epoch = 0  # counts barge-ins and stops, so a line picked up just before one is skipped
+        self.remainder = None  # (text, host, tag, time): what a barge-in cut off, for "continue"
+        self.last_end = 0.0  # when the last line ended (finished, cut or skipped)
+        self.msg_started = 0.0  # when the message being handled began (a recording, or voice mode speech)
+        self.hold_while = lambda: False  # voice mode: True while you are mid-sentence
         threading.Thread(target=self._run, daemon=True).start()
 
-    def say(self, text, priority=False, host=None, keep=True):
+    def say(self, text, priority=False, host=None, keep=True, tag=None, after=None):
         """keep=False: a short acknowledgement that "repeat that" should skip over."""
         text = clean_for_speech(text, limit=max(900, int(CFG.get("max_chars", 900))))
         if not text or self.muted:
+            if after:
+                after(True)
             return
-        self.q.put((text, host, time.time(), keep))
+        self.q.put(Line(text, host, time.time(), keep, tag, after))
 
     def drop_from(self, host):
         """You just answered this session: its queued, held or playing lines are stale, so drop them."""
         if not host:
             return
         # Lines that arrived while you were talking are new to you, so they still play.
-        self.cutoff[host] = recorder.started or time.time()
+        self.cutoff[host] = self.msg_started or recorder.started or time.time()
         if self.replay_host == host:
             self.replay = self.replay_host = None
         if self.current_host == host and self.current_t < self.cutoff[host]:
@@ -371,62 +393,145 @@ class Speaker:
 
     def stop(self):
         """Stop speaking and drop everything queued (the stop key, "be quiet", mute)."""
-        self.stop_flag.set()
-        try:
-            while True:
-                self.q.get_nowait()
-        except queue.Empty:
-            pass
+        with self.lock:
+            if self.current is not None and not self.finished:
+                self.epoch += 1
+            self.stop_flag.set()
+            self._drain(lambda line: True)
+
+    def _drain(self, drop):
+        """Remove the queued lines drop(line) is true for; returns them. Their after() hooks get cut=True."""
+        removed = []
+        with self.q.mutex:
+            kept = []
+            for line in self.q.queue:
+                (removed if drop(line) else kept).append(line)
+            self.q.queue.clear()
+            self.q.queue.extend(kept)
+        for line in removed:
+            if line.after:
+                line.after(True)
+        return removed
 
     def drop_held(self):
         """Forget the line that was cut off when you started talking (you answered it)."""
         self.replay = self.replay_host = None
 
     def hush(self):
-        """Cut the current line because you started talking; it and the rest replay afterwards."""
+        """Cut the current line because you started talking; it and the rest replay afterwards
+        (barge_drops_queue = false)."""
         # Replay only a line genuinely cut mid-synth/playback, and only once (never a replay of a replay).
         if self.current and not self.finished and not self.is_replay and not self.replay:
             self.replay, self.replay_host, self.replay_t = self.current, self.current_host, self.current_t
         self.stop_flag.set()
 
+    def unspoken(self):
+        """The part of the line being spoken that you have not heard yet, from the sentence you were
+        in the middle of (it restarts from its beginning)."""
+        prog = self.progress
+        if not prog or not prog.get("sents"):
+            return self.current or ""
+        ends, consumed = list(prog["ends"]), prog["consumed"]
+        idx = bisect.bisect_right(ends, consumed)  # sentences heard to the end
+        return " ".join(prog["sents"][idx:])
+
+    def barge(self):
+        """You started talking over Relay. Stop now. The line being spoken and that source's queued lines
+        (the same session, or Relay's own streamed answer) are dropped, not replayed; what you had not
+        heard yet is kept for "continue". Other sessions' queued updates stay. Returns True if it cut."""
+        with self.lock:
+            text, host, tag = self.current, self.current_host, self.current_tag
+            playing = text is not None and not self.finished
+            self.replay = self.replay_host = None
+            if not playing:
+                return False
+            self.epoch += 1
+            rest = self.unspoken() if self.current_keep else ""
+            self.stop_flag.set()
+            now = time.time()
+            if host:
+                self.cutoff[host] = now
+
+            def same(line):
+                return (host is not None and line.host == host) or (host is None and tag and line.tag == tag)
+
+            dropped = self._drain(same)
+            parts = [rest] + [d.text for d in dropped if d.keep]
+            joined = "\n".join(p for p in parts if p and p.strip())
+            self.remainder = (joined, host, tag, now) if joined else None
+            return True
+
+    def take_remainder(self, ttl):
+        """The cut-off text, once, if it was cut within ttl seconds; else None."""
+        with self.lock:
+            rem, self.remainder = self.remainder, None
+        if rem and time.time() - rem[3] <= ttl:
+            return rem
+        return None
+
+    def has_remainder(self, ttl):
+        rem = self.remainder
+        return bool(rem and time.time() - rem[3] <= ttl)
+
     def _run(self):
         self.replay = self.current = None
         while True:
             if self.replay:
-                text, host, t, keep = self.replay, self.replay_host, self.replay_t, self.current_keep
+                line = Line(self.replay, self.replay_host, self.replay_t, self.current_keep)
             else:
-                text, host, t, keep = self.q.get()
+                line = self.q.get()
+            text, host, t, keep = line.text, line.host, line.t, line.keep
             self.is_replay = bool(self.replay)
-            while recorder.active:  # never talk over you or into the mic: hold updates until you're done
+            while recorder.active or self.hold_while():  # never talk over you or into the mic
                 time.sleep(0.1)
             if self.is_replay and not self.replay:
                 continue  # the held line was dropped because you answered that session meanwhile
             self.replay = self.replay_host = None
             if self.muted or (host and t < self.cutoff.get(host, 0)):
+                if line.after:
+                    line.after(True)
                 continue  # muted, or you already answered this session after it was said
-            self.finished = False
-            self.current, self.current_host, self.current_t, self.current_keep = text, host, t, keep
-            if keep:
-                self.last_said = text
+            with self.lock:
+                epoch = self.epoch
+                self.finished = False
+                self.current, self.current_host, self.current_t, self.current_keep = text, host, t, keep
+                self.current_tag = line.tag
+                self.progress = {"sents": [], "ends": [], "consumed": 0}
+                if keep:
+                    self.last_said = text
+                rem = self.remainder
+                if rem and rem[1] == host and rem[2] == line.tag:
+                    self.remainder = None  # a fresh line from the same source replaces what was cut
+            cut = True
             try:
                 if host:
                     maybe_auto_switch(host, self.is_replay)
-                self._speak(text)
+                if epoch == self.epoch:  # a barge-in or stop during the switch: this line was cut
+                    cut = self._speak(text, self.progress)
             except Exception:
                 log("speak error", traceback.format_exc())
             finally:
-                self.finished = True
-                self.current = self.current_host = None
+                with self.lock:
+                    self.finished = True
+                    self.current = self.current_host = self.current_tag = None
+                    self.last_end = time.time()
+                if line.after:
+                    try:
+                        line.after(cut)
+                    except Exception:
+                        log("after error", traceback.format_exc())
 
-    def _speak(self, text):
+    def _speak(self, text, progress=None):
+        """Speak text; True if it was cut short."""
         if not text:
-            return
+            return False
         self.stop_flag.clear()
         self.speaking.set()
         try:
-            play_sentences(text, self.stop_flag)
+            play_sentences(text, self.stop_flag, progress)
         finally:
             self.speaking.clear()
+        return self.stop_flag.is_set()
 
 
 _ID_RES = [
@@ -722,12 +827,17 @@ def pause_after(i, n, ends_paragraph):
     return int(CFG.get("paragraph_pause_ms", 600)) if ends_paragraph else int(CFG.get("sentence_pause_ms", 280))
 
 
-def play_sentences(text, stop_flag):
+def play_sentences(text, stop_flag, progress=None):
     """Speak text one sentence at a time with silence between them. The next sentence is synthesized
-    while the current one plays; one output device carries the whole line; stop_flag cuts it at once."""
+    while the current one plays; one output device carries the whole line; stop_flag cuts it at once.
+    progress (a dict) is filled in as it goes: the sentences, where each one's audio ends in the bytes
+    queued, and how many bytes were played, so a barge-in knows what you had not heard yet."""
     sents = split_sentences(text)
     if not sents:
         return
+    if progress is not None:
+        progress["sents"] = [s for s, _ in sents]
+        progress["ends"], progress["consumed"] = [], 0
     vol = float(CFG.get("volume", 1.0))
     buf, lock = bytearray(), threading.Lock()
     fmt, ready, finished = {}, threading.Event(), threading.Event()
@@ -754,6 +864,9 @@ def play_sentences(text, stop_flag):
                 gap = silence_pcm(pause_after(i, len(sents), para_end), fmt["sr"], fmt["nch"])
                 with lock:
                     buf.extend(arr.tobytes() + gap.tobytes())
+                if progress is not None:
+                    done_bytes = progress["ends"][-1] if progress["ends"] else 0
+                    progress["ends"].append(done_bytes + len(arr) * 2 + len(gap) * 2)
                 ready.set()
         except Exception:
             log("synth error", traceback.format_exc())
@@ -781,6 +894,8 @@ def play_sentences(text, stop_flag):
                 del buf[:need]
             if fin and not chunk:
                 break
+            if progress is not None:
+                progress["consumed"] += len(chunk)
             if len(chunk) < need:
                 chunk += bytes(need - len(chunk))  # next sentence not ready yet: silence
             required = yield array.array("h", chunk)
@@ -802,9 +917,10 @@ def play_sentences(text, stop_flag):
     next(g)
     dev.start(g)
     deadline = time.time() + 300
-    while not done.wait(0.05) and not stop_flag.is_set() and time.time() < deadline:
+    while not done.wait(0.01) and not stop_flag.is_set() and time.time() < deadline:
         pass
-    time.sleep(0.15)
+    if not stop_flag.is_set():
+        time.sleep(0.15)  # let the last samples leave the device; a barge-in closes at once
     dev.close()
 
 
@@ -871,6 +987,21 @@ def chime():
         winsound.MessageBeep(winsound.MB_ICONASTERISK)
     except Exception:
         pass
+
+
+def interrupt():
+    """You started talking over Relay (a talk key, or voice mode hearing you). With barge_drops_queue
+    (default) playback stops now, the cut line and that source's queued lines are dropped, a streamed
+    answer is cancelled, and "continue" can resume what you had not heard. Otherwise the old behaviour:
+    the line is cut and replayed after you finish, with the queue kept."""
+    if CFG.get("barge_drops_queue", True):
+        cut = speaker.barge()
+        brain.cancel()
+        if cut:
+            log("barge-in: stopped speech")
+        return cut
+    speaker.hush()
+    return False
 
 
 def maybe_auto_switch(host, is_replay=False):
@@ -1023,7 +1154,7 @@ class Recorder:
         self.take = (0.0, 0.0, 999.0)  # last recording: seconds, raw peak, gap since the one before
 
     def start(self, mode):
-        speaker.hush()  # barge-in: talking cuts speech off, but queued updates are kept
+        interrupt()  # barge-in: talking cuts speech off
         self.chunks, self.mode, self.active = [], mode, True
         self.started = time.time()  # kept after stop: it dates the message being sent
 
@@ -1635,6 +1766,10 @@ LANG_RE = re.compile(
     _LEAD + r"(?:(?:talk|speak|answer|reply)(?: to me)? in (?P<en>english|french)|switch to (?P<sw>english|french)"
     r"|(?:parle|réponds|parlez)(?:-moi)? en (?P<fr>français|francais|anglais))" + _END, re.I)
 _LANG_WORDS = {"english": "en", "anglais": "en", "french": "fr", "français": "fr", "francais": "fr"}
+# "continue" only resumes speech you cut off (see Speaker.barge); otherwise it is a message like any other.
+CONTINUE_RE = re.compile(
+    _LEAD + r"(?:(?:please\s+)?(?:continue|go on|carry on|keep going|go ahead|resume|finish (?:that|what you were saying))"
+    r"|poursuis|vas-y|continue)(?:\s+(?:please|talking|speaking|reading|from there|where you left off))?" + _END, re.I)
 ACKS = {"en": "Passed on.", "fr": "C'est transmis."}
 LANG_SET = {"en": "Okay, English from now on.", "fr": "D'accord, je te parle en français."}
 NOTHING_YET = {"en": "Nothing to repeat yet.", "fr": "Je n'ai encore rien dit."}
@@ -1680,6 +1815,13 @@ def answer_locally(text):
             state["lang_pinned"] = True
         speaker.say(LANG_SET[state["lang"]], keep=False)
         return True
+    if CONTINUE_RE.match(text):
+        rem = speaker.take_remainder(float(CFG["voice_mode"].get("continue_ttl_sec", 180)))
+        if rem:
+            log("continue: resuming the cut line")
+            speaker.say(rem[0], host=rem[1], tag=rem[2])
+            return True
+        return False  # nothing was cut off: "continue" is for a session
     if REPEAT_RE.match(text):
         speaker.drop_held()  # the line you cut is the one being repeated
         said = speaker.last_said
