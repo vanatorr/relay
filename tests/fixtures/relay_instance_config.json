@@ -1,0 +1,12 @@
+{
+  "tts": "windows",
+  "speak_replies": false,
+  "speak_replies_mode": "off",
+  "brain_enabled": false,
+  "summarize_replies": false,
+  "fast_brain": "haiku",
+  "whisper_device": "none",
+  "voice_mode": {"enabled": false},
+  "hotkeys": {"talk": "ctrl+alt+shift+f13", "dictate": "ctrl+alt+shift+f14", "stop": "ctrl+alt+shift+f15", "mute": "ctrl+alt+shift+f16"},
+  "projects": {}
+}

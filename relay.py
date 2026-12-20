@@ -63,7 +63,16 @@ def load_dotenv():
 load_dotenv()
 CFG = load_config()
 LOG = os.environ.get("RELAY_LOG") or os.path.join(HERE, "relay.log")
-SESSIONS_DIR = os.path.join(os.path.expanduser("~"), ".claude", "sessions")
+QUIET_FLAG = os.environ.get("RELAY_QUIET_FLAG") or os.path.join(HERE, ".quiet")  # exists: no reply is spoken
+# A test instance (RELAY_PORT or RELAY_CONFIG set) must never touch the real desktop: it gets a fake audio
+# sink, no microphone, no typing or chat switching, an empty sessions folder and no Claude processes.
+# RELAY_REAL_AUDIO=1 lifts the audio part for a deliberate listening test (it is still on its own port).
+TEST_INSTANCE = bool(os.environ.get("RELAY_PORT") or os.environ.get("RELAY_CONFIG"))
+FAKE_AUDIO = TEST_INSTANCE and os.environ.get("RELAY_REAL_AUDIO") != "1"
+CLAUDE_DIR = os.environ.get("RELAY_CLAUDE_DIR") or (
+    os.path.join(tempfile.gettempdir(), "relay-test-claude") if TEST_INSTANCE
+    else os.path.join(os.path.expanduser("~"), ".claude"))
+SESSIONS_DIR = os.path.join(CLAUDE_DIR, "sessions")
 
 
 def add_cuda_dlls():
@@ -232,6 +241,9 @@ def release_modifiers():
 
 
 def paste_text(text, press_enter):
+    if FAKE_AUDIO:
+        log("test instance: not typing |", text)
+        return
     old = clip_get()
     clip_set(text)
     time.sleep(0.05)
@@ -827,6 +839,29 @@ def pause_after(i, n, ends_paragraph):
     return int(CFG.get("paragraph_pause_ms", 600)) if ends_paragraph else int(CFG.get("sentence_pause_ms", 280))
 
 
+def fake_play(sents, stop_flag, progress=None):
+    """The audio sink of a test instance: no device, no synthesis. It "plays" quickly, honours the stop
+    flag and fills in progress like the real player, so barge-in and "continue" behave the same."""
+    per = 1000
+    if progress is not None:
+        progress["sents"] = [s for s, _ in sents]
+        progress["ends"] = [per * (i + 1) for i in range(len(sents))]
+        progress["consumed"] = 0
+        cb = progress.get("on_audio")
+        if cb:
+            cb()
+    for s, _ in sents:
+        if stop_flag.is_set():
+            return
+        log("fake audio:", s[:90])
+        for _ in range(4):
+            if stop_flag.is_set():
+                return
+            time.sleep(0.005)
+            if progress is not None:
+                progress["consumed"] += per // 4
+
+
 def play_sentences(text, stop_flag, progress=None):
     """Speak text one sentence at a time with silence between them. The next sentence is synthesized
     while the current one plays; one output device carries the whole line; stop_flag cuts it at once.
@@ -835,6 +870,8 @@ def play_sentences(text, stop_flag, progress=None):
     sents = split_sentences(text)
     if not sents:
         return
+    if FAKE_AUDIO:
+        return fake_play(sents, stop_flag, progress)
     if progress is not None:
         progress["sents"] = [s for s, _ in sents]
         progress["ends"], progress["consumed"] = [], 0
@@ -928,18 +965,25 @@ def play_sentences(text, stop_flag, progress=None):
 _EARCONS = {}
 
 
-def _earcon_path(name, notes):
+# name: (notes in Hz, seconds per note, loudness). start/end: the push-to-talk mic. voice_on/voice_off: voice
+# mode. tick: "I heard you" at the end of your speech. soft: a reply was held back (speak_replies_mode).
+EARCONS = {"start": ((523, 784), 0.09, 1.0), "end": ((784, 523), 0.09, 1.0),
+           "voice_on": ((523, 659, 784), 0.08, 1.0), "voice_off": ((784, 659, 523), 0.08, 1.0),
+           "tick": ((1568,), 0.035, 0.8), "soft": ((740,), 0.06, 0.45)}
+
+
+def _earcon_path(name, notes, dur=0.09, amp=1.0):
     """Soft sine notes with a quick fade, written once to a temp wav: rising = start, falling = end."""
     import wave
     if name in _EARCONS:
         return _EARCONS[name]
     sr, out = 44100, []
     for hz in notes:
-        n = int(sr * 0.09)
+        n = int(sr * dur)
         t = np.arange(n) / sr
         env = np.minimum(1.0, t / 0.005) * np.exp(-t * 28)
         out.append(np.sin(2 * np.pi * hz * t) * env)
-    pcm = (np.concatenate(out) * 0.35 * float(CFG.get("earcon_volume", 1.0)) * 32767).astype(np.int16)
+    pcm = (np.concatenate(out) * 0.35 * amp * float(CFG.get("earcon_volume", 1.0)) * 32767).astype(np.int16)
     path = os.path.join(tempfile.gettempdir(), f"relay_{name}_{os.getpid()}.wav")
     with wave.open(path, "wb") as w:
         w.setnchannels(1)
@@ -952,11 +996,13 @@ def _earcon_path(name, notes):
 
 def earcon(kind):
     """start: rising C-G, end: falling G-C. Async so the mic opens without delay."""
-    notes = {"start": (523, 784), "end": (784, 523)}[kind]
+    notes, dur, amp = EARCONS[kind]
+    if FAKE_AUDIO:
+        return
     try:
-        winsound.PlaySound(_earcon_path(kind, notes), winsound.SND_FILENAME | winsound.SND_ASYNC)
+        winsound.PlaySound(_earcon_path(kind, notes, dur, amp), winsound.SND_FILENAME | winsound.SND_ASYNC)
     except Exception:
-        winsound.Beep(880 if kind == "start" else 440, 80)
+        beep(880 if kind == "start" else 440, 80)
 
 
 def play_with_winsound(samples, nch, sr, stop_flag):
@@ -978,11 +1024,32 @@ def play_with_winsound(samples, nch, sr, stop_flag):
 speaker = Speaker()
 state = {"attached": None, "last_speaker": None, "last_sent": None, "pending": {}, "spoken_recap": {},
          "shown": None, "auto_switch": bool(CFG.get("auto_switch", True)), "recaps": {},
-         "replies": {}, "lang": CFG.get("speak_language") or "en"}
+         "replies": {}, "lang": CFG.get("speak_language") or "en",
+         "spoken_at": {}, "suppressed": {}, "unheard": {}, "digest_timers": {}, "last_unheard_sid": None,
+         "last_user_turn": 0.0}
 state_lock = threading.Lock()
 
 
+voice = None  # the VoiceMode controller, created when voice mode is switched on
+
+
+def voice_active():
+    return bool(voice is not None and voice.on)
+
+
+def beep(freq, ms):
+    """A short tone on the real speakers; silent in a test instance."""
+    if FAKE_AUDIO:
+        return
+    try:
+        winsound.Beep(freq, ms)
+    except Exception:
+        pass
+
+
 def chime():
+    if FAKE_AUDIO:
+        return
     try:
         winsound.MessageBeep(winsound.MB_ICONASTERISK)
     except Exception:
@@ -1014,8 +1081,123 @@ def maybe_auto_switch(host, is_replay=False):
     with state_lock:
         state["shown"] = host
     log("auto switch to", host)
+    if FAKE_AUDIO:
+        return
     os.startfile(session_link(host))
     time.sleep(0.4)  # let the chat open before its reply starts
+
+
+# --------------------------------------------------------------------------- reply throttle
+# A busy session (background agents especially) can report every 15 to 60 seconds. Reading each one out
+# is noise, so in "smart" mode a reply that follows another from the same session within speak_min_gap_s
+# is held back: a soft tick instead of speech, the text kept for "report", and one digest line when the
+# window closes. Replies that need you are always spoken.
+URGENT_RE = re.compile(
+    r"\bneeds?\s+your\b|\bapprov|\bblocked\b|\bblocker\b|\berrors?\b|\bfail(?:ed|ure|ures|ing|s)?\b|\bexceptions?\b"
+    r"|\bcrash(?:ed|es)?\b|\bwaiting\s+(?:for|on)\s+you\b|\bneeds?\s+(?:a\s+|an\s+)?(?:decision|answer|input)\b", re.I)
+COUNT_WORDS = {2: "Two", 3: "Three", 4: "Four", 5: "Five", 6: "Six", 7: "Seven", 8: "Eight", 9: "Nine", 10: "Ten"}
+
+
+def reply_urgency(raw):
+    """Why this reply must be spoken whatever the gap, or "" if it can wait. A question to you (a question
+    mark near the end), needing you, approval, blocked, or an error."""
+    t = re.sub(r"```.*?```", " ", raw or "", flags=re.S)
+    t = re.sub(r"`[^`]*`", " ", t).strip()
+    if "?" in t[-400:]:
+        return "asks you a question"
+    m = URGENT_RE.search(t)
+    return f"mentions '{m.group(0).lower()}'" if m else ""
+
+
+def gate_reply(sid, cwd, raw, now=None):
+    """Should this session reply be spoken? Logs every dropped or held reply with its reason."""
+    mode = str(CFG.get("speak_replies_mode", "smart")).lower()
+    if os.path.exists(QUIET_FLAG):
+        mode = "off"  # the .quiet file is a hard override: no reply is spoken, whatever the mode
+    s = session_by_id(sid)
+    name = s["name"] if s else (os.path.basename(cwd or "") or "a session")
+    if mode == "off":
+        hold_reply(sid, cwd, raw, name, "speak_replies_mode is off", soft=False)
+        return False
+    if mode == "all":
+        return True
+    now = time.time() if now is None else now
+    why = reply_urgency(raw)
+    if why:
+        log(f"reply spoken ({name}): {why}")
+        return True
+    gap = float(CFG.get("speak_min_gap_s", 60))
+    ask_window = float(CFG.get("speak_after_ask_s", 90))
+    with state_lock:
+        last = state["spoken_at"].get(sid, 0.0)
+        asked = now - state["last_user_turn"]
+    if voice_active() and asked <= ask_window:
+        log(f"reply spoken ({name}): you asked something {asked:.0f}s ago in voice mode")
+        return True
+    since = now - last
+    if since >= gap:
+        return True
+    hold_reply(sid, cwd, raw, name, f"{since:.0f}s since the last spoken reply, under speak_min_gap_s={gap:.0f}",
+               gap_left=gap - since)
+    return False
+
+
+def hold_reply(sid, cwd, raw, name, reason, soft=True, gap_left=None):
+    """Not spoken: keep the text for "report" and "what did it say", tick softly, and plan one digest line."""
+    host = s["host"] if (s := session_by_id(sid)) else None
+    with state_lock:
+        state["suppressed"][sid] = state["suppressed"].get(sid, 0) + 1
+        n = state["suppressed"][sid]
+        un = state["unheard"].setdefault(sid, [])
+        un.append(raw[:3000])
+        del un[:-8]
+        state["last_unheard_sid"] = sid
+        if host:
+            state["last_speaker"] = host  # so "tell me the report" is about this one
+    remember(sid, first_sentences(raw, 2, 300))
+    log(f"reply held back ({name}), {reason}; {n} unheard from it")
+    if soft and not claude_in_front():
+        earcon("soft")
+    if gap_left is not None and CFG.get("speak_burst_summary", True):
+        with state_lock:
+            if sid in state["digest_timers"]:
+                return
+            t = threading.Timer(gap_left + 1.0, flush_digest, (sid, cwd))
+            t.daemon = True
+            state["digest_timers"][sid] = t
+        t.start()
+
+
+def flush_digest(sid, cwd):
+    """One line for a burst: "Four more updates, say report to hear them." At most once per window."""
+    with state_lock:
+        state["digest_timers"].pop(sid, None)
+        n = state["suppressed"].get(sid, 0)
+    if n < int(CFG.get("speak_burst_min", 2)):
+        log(f"digest skipped: only {n} unheard from {sid[:8]}")
+        return
+    word = COUNT_WORDS.get(n, str(n))
+    line = (f"{word} more updates, say report to hear them." if state["lang"] != "fr"
+            else f"{n} mises à jour de plus, dis rapport pour les entendre.")
+    log(f"digest: {n} held back replies")
+    with state_lock:
+        state["suppressed"][sid] = 0  # the unheard texts stay for "report"
+    mark_reply_spoken(sid)
+    announce(sid, cwd, line)
+
+
+def mark_reply_spoken(sid):
+    with state_lock:
+        state["spoken_at"][sid] = time.time()
+
+
+def take_unheard():
+    """(session, [texts]) held back since the last digest or report, once; or (None, [])."""
+    with state_lock:
+        sid = state.get("last_unheard_sid")
+        raws = state["unheard"].pop(sid, []) if sid else []
+        state["suppressed"][sid] = 0 if sid else 0
+    return (session_by_id(sid) if sid else None), raws
 
 
 def announce(session_id, cwd, text):
@@ -1050,7 +1232,8 @@ def handle_event(ev):
         text = ((ti.get("recap") or "") + " " + (ti.get("ask") or "")).strip()
         with state_lock:
             state["spoken_recap"][sid] = bool(text)
-        if text and CFG.get("speak_replies", True):
+        if text and CFG.get("speak_replies", True) and gate_reply(sid, cwd, text):
+            mark_reply_spoken(sid)
             announce(sid, cwd, text)
         return
     if kind == "Stop":
@@ -1063,9 +1246,11 @@ def handle_event(ev):
                 state["replies"][sid] = (time.time(), raw)  # for "tell me the report"
         if already:
             return  # the wrap_up recap was already spoken this turn
-        text = spoken_reply(raw)
-        if text and CFG.get("speak_replies", True):
-            announce(sid, cwd, text)
+        if raw.strip() and CFG.get("speak_replies", True) and gate_reply(sid, cwd, raw):
+            text = spoken_reply(raw)
+            if text:
+                mark_reply_spoken(sid)
+                announce(sid, cwd, text)
         return
     if kind == "Notification":
         nt = ev.get("notification_type") or ""
@@ -1154,6 +1339,9 @@ class Recorder:
         self.take = (0.0, 0.0, 999.0)  # last recording: seconds, raw peak, gap since the one before
 
     def start(self, mode):
+        if FAKE_AUDIO:
+            log("test instance: no microphone")
+            return
         interrupt()  # barge-in: talking cuts speech off
         self.chunks, self.mode, self.active = [], mode, True
         self.started = time.time()  # kept after stop: it dates the message being sent
@@ -1252,12 +1440,22 @@ _model_ready = threading.Event()
 
 
 def load_model():
+    """whisper_device: "auto" (GPU, else CPU), "cpu", "cuda", or "none" (do not load it at all)."""
+    dev = str(CFG.get("whisper_device", "auto")).lower()
     try:
+        if dev == "none" or FAKE_AUDIO:
+            log("whisper not loaded (test instance or whisper_device none)")
+            return
         from faster_whisper import WhisperModel
+        if dev == "cpu":
+            _model["m"] = WhisperModel(CFG["whisper_model"], device="cpu", compute_type="int8")
+            return
         try:
             _model["m"] = WhisperModel(CFG["whisper_model"], device="cuda", compute_type="float16")
             log("whisper ready on GPU")
         except Exception:
+            if dev == "cuda":
+                raise
             log("GPU failed, using CPU:", traceback.format_exc().splitlines()[-1])
             _model["m"] = WhisperModel(CFG["whisper_model"], device="cpu", compute_type="int8")
     finally:
@@ -1357,6 +1555,9 @@ def parse_tell(text):
 def deliver(session, text):
     """Open the session in the Claude app and type the message, as the user would."""
     speaker.drop_from(session.get("host"))  # anything it was still saying is answered now
+    if FAKE_AUDIO:
+        log("test instance: not delivering to", session["name"], "|", text)
+        return
     prev = fg_window()
     was_claude = window_proc(prev) == "claude.exe"
     os.startfile(session_link(session["host"]))
@@ -1547,6 +1748,8 @@ class Brain:
         exe = self.which("claude")
         if not exe:
             return None
+        if FAKE_AUDIO and self.popen is subprocess.Popen:
+            return None  # a test instance never starts a real Claude process (no Haiku, no summarizer)
         cwd = os.path.join(HERE, "brain")  # empty folder: no CLAUDE.md or project settings found
         os.makedirs(cwd, exist_ok=True)
         try:
@@ -1761,7 +1964,8 @@ SAID_IT_RE = re.compile(
 REPORT_RE = re.compile(
     _LEAD + r"(?:(?:can|could) you\s+)?(?:(?:tell|read|give|walk) me(?: through)? (?:the|that|its|his|her) (?:full |whole |complete )?"
     r"(?:report|reply|answer|message|details|update)|tell me more|more details?|what(?:['’]s| is) (?:in )?the report"
-    r"|(?:donne|lis|dis)[- ]moi (?:le |les |la )?(?:rapport|détails|details|réponse)|plus de détails)" + _END, re.I)
+    r"|(?:donne|lis|dis)[- ]moi (?:le |les |la )?(?:rapport|détails|details|réponse)|plus de détails"
+    r"|(?:the |my )?(?:report|updates)|(?:le )?rapport)" + _END, re.I)
 LANG_RE = re.compile(
     _LEAD + r"(?:(?:talk|speak|answer|reply)(?: to me)? in (?P<en>english|french)|switch to (?P<sw>english|french)"
     r"|(?:parle|réponds|parlez)(?:-moi)? en (?P<fr>français|francais|anglais))" + _END, re.I)
@@ -1836,6 +2040,12 @@ def answer_locally(text):
         speaker.say(f"{short_name(s)}. {lines[-1][1]}" if lines else NO_REPLY[lang])
         return True
     if REPORT_RE.match(text):
+        held_for, held = take_unheard()  # replies held back by speak_replies_mode come first
+        if held:
+            speaker.drop_held()
+            said = spoken_reply("\n\n---\n\n".join(held), detailed=True)
+            speaker.say(f"{short_name(held_for)}. {said}" if held_for else said)
+            return True
         s, raw = last_reply()
         if not raw:
             speaker.say(NO_REPLY[lang])
@@ -1857,7 +2067,7 @@ def transcript_path(session):
     sid = session.get("id") or ""
     if not re.fullmatch(r"[0-9a-f-]{36}", sid):
         return None  # projects and unknown sessions have none
-    hits = glob.glob(os.path.join(os.path.expanduser("~"), ".claude", "projects", "*", sid + ".jsonl"))
+    hits = glob.glob(os.path.join(CLAUDE_DIR, "projects", "*", sid + ".jsonl"))
     return hits[0] if hits else None
 
 
@@ -1998,6 +2208,8 @@ def handle_talk(text, take=None):
             log("nothing heard (%.1fs, peak %.3f, %.1fs after the last take), not said" % take)
         return
     log("heard:", text)
+    with state_lock:
+        state["last_user_turn"] = time.time()
     if STOP_RE.match(text):
         speaker.stop()
         brain.cancel()
@@ -2075,7 +2287,7 @@ def handle_talk(text, take=None):
     # Short spoken confirmation with a cancel window (Ctrl+Alt+X or the talk key cancels).
     cancel.clear()
     log("to", target["name"], "(press stop to cancel)")
-    winsound.Beep(1100, 60)  # a tick instead of a spoken "To {name}": saves ~3 s
+    beep(1100, 60)  # a tick instead of a spoken "To {name}": saves ~3 s
     if cancel.wait(CFG.get("cancel_window_sec", 0.6)):
         speaker.say("Cancelled.")
         return
@@ -2103,7 +2315,7 @@ def on_hotkey(name):
     elif name == "mute":
         speaker.muted = not speaker.muted
         speaker.stop()
-        winsound.Beep(440 if speaker.muted else 990, 120)
+        beep(440 if speaker.muted else 990, 120)
         log("muted" if speaker.muted else "unmuted")
 
 
@@ -2139,6 +2351,9 @@ def parse_hotkey(s):
 
 
 def hotkey_loop():
+    if FAKE_AUDIO:
+        while True:  # a test instance registers no global hotkeys
+            time.sleep(3600)
     names = {}
     for i, (name, combo) in enumerate(CFG["hotkeys"].items(), start=1):
         if name == "voice" and not CFG["voice_mode"].get("enabled"):
@@ -2157,9 +2372,19 @@ def hotkey_loop():
                 log("hotkey error", traceback.format_exc())
 
 
+class Hub(ThreadingHTTPServer):
+    # On Windows SO_REUSEADDR lets a second Relay bind the port a running one holds, and then every
+    # event is spoken once per copy. Without it the second copy fails to bind and exits.
+    allow_reuse_address = False
+    daemon_threads = True
+
+
 def main():
+    if TEST_INSTANCE and CFG["port"] == 47811:
+        print("A test instance must not use the live port 47811: set RELAY_PORT to another port.")
+        return
     try:
-        server = ThreadingHTTPServer(("127.0.0.1", CFG["port"]), Handler)
+        server = Hub(("127.0.0.1", CFG["port"]), Handler)
     except OSError:
         print("Relay is already running.")
         return
@@ -2169,6 +2394,9 @@ def main():
         summarizer.start(CFG)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     log("relay up on port", CFG["port"], "| tts:", CFG.get("tts"))
+    if FAKE_AUDIO:
+        log("TEST INSTANCE: fake audio sink, no mic, no typing, no hotkeys, no Claude processes, "
+            "sessions from", SESSIONS_DIR)
     if "--quiet" not in sys.argv:
         speaker.say("Relay is on.")
     hotkey_loop()
