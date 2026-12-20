@@ -911,7 +911,7 @@ def handle_event(ev):
         text = ((ti.get("recap") or "") + " " + (ti.get("ask") or "")).strip()
         with state_lock:
             state["spoken_recap"][sid] = bool(text)
-        if text:
+        if text and CFG.get("speak_replies", True):
             announce(sid, cwd, text)
         return
     if kind == "Stop":
@@ -925,7 +925,7 @@ def handle_event(ev):
         if already:
             return  # the wrap_up recap was already spoken this turn
         text = spoken_reply(raw)
-        if text:
+        if text and CFG.get("speak_replies", True):
             announce(sid, cwd, text)
         return
     if kind == "Notification":
@@ -973,6 +973,35 @@ class Handler(BaseHTTPRequestHandler):
 
 
 # --------------------------------------------------------------------------- speech in
+class PlaybackLoopback(miniaudio.CaptureDevice):
+    """Use miniaudio's native WASAPI loopback device to record a playback endpoint."""
+
+    def __init__(self, device_id):
+        miniaudio.AbstractDevice.__init__(self)
+        self.format = miniaudio.SampleFormat.SIGNED16
+        self.sample_width = 2
+        self.nchannels = 1
+        self.sample_rate = 16000
+        self.buffersize_msec = 100
+        self._ffi_handle = miniaudio.ffi.new_handle(self)
+        lib, ffi = miniaudio.lib, miniaudio.ffi
+        self._devconfig = lib.ma_device_config_init(lib.ma_device_type_loopback)
+        self._devconfig.sampleRate = self.sample_rate
+        self._devconfig.capture.channels = self.nchannels
+        self._devconfig.capture.format = self.format.value
+        self._devconfig.capture.pDeviceID = device_id
+        self._devconfig.periodSizeInMilliseconds = self.buffersize_msec
+        self._devconfig.pUserData = self._ffi_handle
+        self._devconfig.dataCallback = lib._internal_data_callback
+        self._devconfig.stopCallback = lib._internal_stop_callback
+        self._context = self._make_context([miniaudio.Backend.WASAPI])
+        result = lib.ma_device_init(self._context, ffi.addressof(self._devconfig), self._device)
+        if result != lib.MA_SUCCESS:
+            self._device = None
+            self.close()
+            raise miniaudio.MiniaudioError("failed to initialize playback loopback", result)
+
+
 class Recorder:
     def __init__(self):
         self.active = False
@@ -980,6 +1009,8 @@ class Recorder:
         self.mode = None
         self.chunks = []
         self.dev = None
+        self.loopback_dev = None
+        self.loopback_chunks = []
         self.ended = 0.0  # when the previous recording stopped
         self.take = (0.0, 0.0, 999.0)  # last recording: seconds, raw peak, gap since the one before
 
@@ -988,14 +1019,17 @@ class Recorder:
         self.chunks, self.mode, self.active = [], mode, True
         self.started = time.time()  # kept after stop: it dates the message being sent
 
-        def gen():
+        self.loopback_chunks = []
+
+        def gen(chunks):
             _ = yield
             while True:
                 data = yield
                 if data:
-                    self.chunks.append(bytes(data))
+                    chunks.append(bytes(data))
 
-        dev_id, want = None, (CFG.get("mic") or "").lower()
+        mic_name = CFG.get("dictate_mic", CFG.get("mic")) if mode == "dictate" else CFG.get("mic")
+        dev_id, want = None, (mic_name or "").lower()
         if want:
             for d in miniaudio.Devices().get_captures():
                 if want in d["name"].lower():
@@ -1006,9 +1040,28 @@ class Recorder:
         self.dev = miniaudio.CaptureDevice(input_format=miniaudio.SampleFormat.SIGNED16,
                                            nchannels=1, sample_rate=16000, buffersize_msec=200,
                                            device_id=dev_id)
-        g = gen()
+        g = gen(self.chunks)
         next(g)
-        self.dev.start(g)
+        loopback_name = CFG.get("dictate_loopback") if mode == "dictate" else None
+        try:
+            if loopback_name:
+                playback = next((d for d in miniaudio.Devices().get_playbacks()
+                                 if loopback_name.lower() in d["name"].lower()), None)
+                if playback is None:
+                    raise RuntimeError(f"playback device not found: {loopback_name}")
+                self.loopback_dev = PlaybackLoopback(playback["id"])
+                loopback_gen = gen(self.loopback_chunks)
+                next(loopback_gen)
+                self.loopback_dev.start(loopback_gen)
+                log("dictation playback loopback:", playback["name"])
+            self.dev.start(g)
+        except Exception:
+            self.dev.close()
+            if self.loopback_dev is not None:
+                self.loopback_dev.close()
+                self.loopback_dev = None
+            self.active = False
+            raise
         earcon("start")
         log("recording", mode)
         threading.Thread(target=self._watchdog, args=(self.started,), daemon=True).start()
@@ -1029,9 +1082,20 @@ class Recorder:
             return None, None
         time.sleep(0.25)  # keep the last word
         self.dev.close()
+        if self.loopback_dev is not None:
+            self.loopback_dev.close()
+            self.loopback_dev = None
         self.active = False
         earcon("end")
         pcm = np.frombuffer(b"".join(self.chunks), dtype=np.int16).astype(np.float32) / 32768.0
+        if self.loopback_chunks:
+            playback = np.frombuffer(b"".join(self.loopback_chunks), dtype=np.int16).astype(np.float32) / 32768.0
+            log(f"playback recorded {len(playback) / 16000:.1f}s, peak {float(np.abs(playback).max()):.3f}")
+            total = max(len(pcm), len(playback))
+            combined = np.zeros(total, dtype=np.float32)
+            combined[:len(pcm)] += pcm
+            combined[:len(playback)] += playback
+            pcm = np.clip(combined, -1.0, 1.0)
         peak = float(np.abs(pcm).max()) if len(pcm) else 0.0
         self.take = (len(pcm) / 16000, peak, self.started - self.ended if self.ended else 999.0)
         self.ended = time.time()
