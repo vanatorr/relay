@@ -20,6 +20,7 @@ Committed: test-instance overrides, barge-in that drops the queue + "continue", 
 ## Security to fix before any control tools
 - Port 47811 `/event` and `/say` accept any local POST: add a per-install token (and prefer a named pipe) before Relay can send text to sessions.
 - Accounts: provider logins stay in their own CLIs/keychain; the app never collects passwords. Owner (2026-12-20): build it future-proof in case it becomes a business: single user now, multi-user accounts and a sync server addable later without a rewrite.
+- Credentials (owner): copy the Grok Bot Vault model: Vault -> password manager -> Secure Form window; agents only get handles; see docs/research/CREDENTIALS_RESEARCH.md.
 - Language: owner points to Anthropic's Rattle (https://github.com/anthropics/rattle); research and the repo README (checked 2026-12-20): verified-compiler research preview, x86 Linux executables only, not maintained, not security audited -> not used now.
 
 ## In flight (2026-12-20 ~03:00)

@@ -87,3 +87,11 @@ Do better (where OpenClaw is weak):
 - Confirm OpenClaw's subscription OAuth flow and token refresh behavior (not in the pages read).
 - Confirm the exact Windows Credential Manager and DPAPI APIs before implementation.
 - Verify the 42,000 exposed-instance figure before quoting it publicly. Not verified.
+
+## Owner decision (2026-12-20): copy the Grok Bot Vault model
+Reference: xAI's Grok Bot Vault docs (https://docs.x.ai/grok-bot/vault, https://docs.x.ai/grok-bot/approvals-security-and-privacy).
+- **Vault**: logins, cards and API keys are saved once; the assistant uses them without ever seeing the value.
+- **Lookup order**: our Vault (Windows Credential Manager, DPAPI) -> a connected password manager (e.g. 1Password CLI, optional) -> a **Secure Form**.
+- **Secure Form**: when a secret is needed, the app opens its own native window on screen (not the chat, not anything the model writes); the value is masked, goes straight into the Vault, is excluded from transcripts and logs, and is never shown to the model or shown again.
+- **What agents get**: only a handle (e.g. `vault://github/token`). The value is injected at execution time (environment variable or fill), and any echo of it in tool output is redacted before the model or the transcript sees it.
+- **Never**: secrets typed in chat, secrets in prompts, secrets in plain files. Single sign-on, passkeys and QR logins are done by the owner in the provider's own window.
