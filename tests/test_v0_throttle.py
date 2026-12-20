@@ -37,7 +37,10 @@ def rig(monkeypatch):
     monkeypatch.setitem(relay.CFG, "speak_min_gap_s", 60)
     monkeypatch.setitem(relay.CFG, "speak_replies", True)
     monkeypatch.setattr(relay, "voice", None)
-    return said, ticks, logs
+    yield said, ticks, logs
+    for t in list(relay.state["digest_timers"].values()):
+        t.cancel()  # a digest timer must not outlive its test and speak during the next one
+    relay.state["digest_timers"].clear()
 
 
 def stop(sid, text):

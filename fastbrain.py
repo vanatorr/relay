@@ -319,6 +319,7 @@ class FastBrain:
         self._no_reasoning = False
         self._down_until = 0.0
         self.last = {}            # timings of the last call: ttft_ms, total_ms, model
+        self.last_ttft_ms = None  # set the moment the first token of the current call arrives
 
     # -- availability
     def available(self):
@@ -479,6 +480,7 @@ class FastBrain:
                     if delta:
                         if first is None:
                             first = self._clock()
+                            self.last_ttft_ms = round((first - sent) * 1000)
                             if conn.sock is not None:
                                 conn.sock.settimeout(self.s.total_timeout_sec)
                         n_chars += len(delta)

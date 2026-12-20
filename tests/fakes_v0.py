@@ -41,6 +41,9 @@ class FakePlayer:
             progress["consumed"] = 0
         self.playing = True
         self.started.set()
+        cb = progress.get("on_audio") if progress is not None else None
+        if cb:
+            cb()  # like the real player: the first audio leaves the device now
         try:
             steps = max(1, int(self.sentence_sec / 0.005))
             for _ in sents:

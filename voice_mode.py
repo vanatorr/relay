@@ -248,7 +248,7 @@ class Segmenter:
             self._sil_ms += FRAME_MS
         if playing and not self._barged and self._speech_ms >= self._need_ms(True):
             self._barged = True
-            out.append(Ev("barge", now, {"onset": self._onset, "speech_ms": self._speech_ms}))
+            out.append(Ev("barge", now, {"onset": self._onset, "speech_ms": self._speech_ms, "t": now}))
         too_long = len(self._frames) * FRAME_MS >= p.max_utterance_sec * 1000
         if self._sil_ms >= p.end_silence_ms or too_long:
             out += self._finish(now)
@@ -267,7 +267,7 @@ class Segmenter:
         out = [Ev("speech_start", now, {"onset": self._onset, "playing": playing})]
         if playing:
             self._barged = True
-            out.append(Ev("barge", now, {"onset": self._onset, "speech_ms": self._speech_ms}))
+            out.append(Ev("barge", now, {"onset": self._onset, "speech_ms": self._speech_ms, "t": now}))
         return out
 
     def _finish(self, now):
