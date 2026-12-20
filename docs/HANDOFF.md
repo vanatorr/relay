@@ -1,6 +1,6 @@
 # Relay handoff (2026-12-20)
 
-State for whoever picks this up (a new session or after context compaction). Owner: Amir.
+State for whoever picks this up (a new session or after context compaction). Owner: the repo owner.
 
 ## Live system
 - Live Relay = `relay.py` started 01:38 from this folder (pythonw). It still runs the OLD code; nothing below is live until it is restarted with `stop-relay.ps1` / `start-relay.ps1`.
@@ -27,5 +27,3 @@ Committed: test-instance overrides, barge-in that drops the queue + "continue", 
 - Design artifact "Agent Whiteboard — design" (claude-artifacts, Design type) by a subagent.
 - Research: `docs/research/UI_STACK_RESEARCH.md` (Anthropic's new language the owner mentioned, maybe "Rattle"; Rust UI options; per-component languages; agent control APIs; signed updates; token efficiency).
 
-## Story project (paused by owner)
-In `C:\code\ue-ocean\docs\story`: ch1-5 prose + script edits uncommitted, ch6 prose half-edited, `FULL_STORY.md` stale. See `docs/story/NAMES.md`.
