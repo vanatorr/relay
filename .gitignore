@@ -4,3 +4,6 @@ config.json
 .venv/
 __pycache__/
 models/
+.quiet
+.quiet-codex
+codex_hook.log

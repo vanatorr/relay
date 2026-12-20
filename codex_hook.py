@@ -7,7 +7,26 @@ import json
 import os
 import re
 import sys
+import traceback
 import urllib.request
+
+
+def _never_fail(etype, evalue, tb):
+    """Any crash is logged and Codex still gets a clean '{}' with exit 0 (a failing hook shows an error in Codex)."""
+    try:
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "codex_hook.log"), "a", encoding="utf-8") as f:
+            f.write("CRASH " + "".join(traceback.format_exception(etype, evalue, tb)))
+    except Exception:
+        pass
+    try:
+        sys.stdout.write("{}\n")
+        sys.stdout.flush()
+    except Exception:
+        pass
+    os._exit(0)
+
+
+sys.excepthook = _never_fail
 
 try:
     raw = sys.stdin.buffer.read()
@@ -40,8 +59,19 @@ except Exception:
         "last_assistant_message": grab("last_assistant_message"),
     }
 
+try:  # debug trace (no message text): proves whether Codex ran this hook and what it sent
+    import time as _t
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "codex_hook.log"), "a", encoding="utf-8") as _f:
+        _f.write("%s bytes=%d event=%s keys=%s msg_len=%d\n" % (
+            _t.strftime("%H:%M:%S"), len(raw), ev.get("hook_event_name"), ",".join(sorted(ev.keys()))[:120],
+            len(ev.get("last_assistant_message") or "")))
+except Exception:
+    pass
+
 try:
-    if (ev.get("hook_event_name") or "Stop") == "Stop" and not ev.get("stop_hook_active"):
+    # Codex has its own off-switch (.quiet-codex) so silencing Claude's replies (.quiet) does not mute Codex.
+    quiet = os.path.exists(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".quiet-codex"))
+    if (ev.get("hook_event_name") or "Stop") == "Stop" and not ev.get("stop_hook_active") and not quiet:
         cwd = ev.get("cwd") or ""
         folder = os.path.basename(cwd.rstrip("\\/")) or "session"
         out = {

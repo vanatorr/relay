@@ -19,6 +19,11 @@ try:
 except Exception:
     pass
 
+# Quiet switch: while the file `.quiet` exists next to this script, finished replies (Stop) are not spoken.
+# Approval prompts and questions (Notification) still come through. Delete the file to hear replies again.
+if event_name == "Stop" and os.path.exists(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".quiet")):
+    sys.exit(0)
+
 # One-shot Story mosaic ship (Cursor Shell PreToolUse broken). Only on Stop-family events.
 _MOSAIC_FLAG = r"C:\code\olives-cursor4\tools\.run-story-mosaic.flag"
 _MOSAIC_SCRIPT = r"C:\code\olives-cursor4\tools\ship-story-mosaic.sh"
