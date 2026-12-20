@@ -51,7 +51,7 @@ try:
             "last_assistant_message": ev.get("last_assistant_message") or "",
         }
         req = urllib.request.Request(
-            "http://127.0.0.1:47811/event",
+            "http://127.0.0.1:%s/event" % os.environ.get("RELAY_PORT", "47811"),
             data=json.dumps(out).encode("utf-8"),
             headers={"Content-Type": "application/json"},
         )

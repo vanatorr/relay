@@ -26,15 +26,23 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
+# Settings whose defaults are dicts: a partial dict in config.json fills in the rest of the defaults.
+NESTED_CONFIG = ("hotkeys", "voice_mode", "vertex")
+
+
 def load_config():
-    """config.example.json holds the defaults; your own config.json (not in git) overrides them."""
+    """config.example.json holds the defaults; your own config.json (not in git) overrides them.
+    RELAY_CONFIG points at another file (a second test instance) and RELAY_PORT overrides the port."""
     cfg = json.load(open(os.path.join(HERE, "config.example.json"), encoding="utf-8"))
-    mine = os.path.join(HERE, "config.json")
+    mine = os.environ.get("RELAY_CONFIG") or os.path.join(HERE, "config.json")
     if os.path.exists(mine):
         user = json.load(open(mine, encoding="utf-8"))
-        hk = {**cfg.get("hotkeys", {}), **user.pop("hotkeys", {})}
+        for key in NESTED_CONFIG:
+            if isinstance(user.get(key), dict):
+                cfg[key] = {**(cfg.get(key) or {}), **user.pop(key)}
         cfg.update(user)
-        cfg["hotkeys"] = hk
+    if os.environ.get("RELAY_PORT"):
+        cfg["port"] = int(os.environ["RELAY_PORT"])
     return cfg
 
 
@@ -52,7 +60,7 @@ def load_dotenv():
 
 load_dotenv()
 CFG = load_config()
-LOG = os.path.join(HERE, "relay.log")
+LOG = os.environ.get("RELAY_LOG") or os.path.join(HERE, "relay.log")
 SESSIONS_DIR = os.path.join(os.path.expanduser("~"), ".claude", "sessions")
 
 
@@ -1991,6 +1999,8 @@ def parse_hotkey(s):
 def hotkey_loop():
     names = {}
     for i, (name, combo) in enumerate(CFG["hotkeys"].items(), start=1):
+        if name == "voice" and not CFG["voice_mode"].get("enabled"):
+            continue  # voice mode is off unless config.json turns it on: its key stays free
         mods, vk = parse_hotkey(combo)
         if user32.RegisterHotKey(None, i, mods, vk):
             names[i] = name

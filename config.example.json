@@ -30,11 +30,48 @@
   "speak_when_claude_focused": true,
   "return_focus_after_send": true,
   "cancel_window_sec": 0.6,
+  "_comment_barge": "Speaking over Relay (a talk key, or voice mode) stops it now and drops that line and that session's queued lines. Say 'continue' to hear the rest. false keeps the old behaviour: queued lines survive and the cut line is replayed.",
+  "barge_drops_queue": true,
+  "whisper_device": "auto",
+  "_comment_fast_brain": "'haiku' (default) uses the warm claude CLI processes. 'vertex' uses a streaming Gemini Flash call on your Vertex project for spoken summaries and open questions, and falls back to haiku if it fails. See the vertex block.",
+  "fast_brain": "haiku",
+  "vertex": {
+    "_comment": "base_url, gcloud: when null they are read from [model_providers.vertex] in ~/.codex/config.toml. account: optional gcloud account for the token. models: tried in order until one answers.",
+    "base_url": null,
+    "gcloud": null,
+    "account": null,
+    "models": ["gemini-2.5-flash-lite", "gemini-2.5-flash"],
+    "token_ttl_sec": 2700,
+    "first_token_timeout_sec": 6,
+    "total_timeout_sec": 20,
+    "retry_after_sec": 120
+  },
+  "_comment_voice_mode": "Hands-free mode, off at startup. Toggle with hotkeys.voice or say 'stop listening'. Only on when enabled is true.",
+  "voice_mode": {
+    "enabled": false,
+    "headphones": true,
+    "barge_min_ms": 300,
+    "end_silence_ms": 800,
+    "hold_ms": 1000,
+    "vad_threshold": 0.5,
+    "min_utterance_ms": 250,
+    "preroll_ms": 300,
+    "max_utterance_sec": 60,
+    "echo_threshold": 0.8,
+    "echo_barge_min_ms": 700,
+    "loopback": null,
+    "unnamed_to": "brain",
+    "gain": 1.0,
+    "continue_ttl_sec": 180,
+    "history_turns": 10,
+    "tick": true
+  },
   "hotkeys": {
     "talk": "ctrl+shift+space",
     "dictate": "ctrl+alt+d",
     "stop": "ctrl+alt+x",
-    "mute": "ctrl+alt+n"
+    "mute": "ctrl+alt+n",
+    "voice": "ctrl+alt+v"
   },
   "projects": {
     "my project": "chan_REPLACE_WITH_PROJECT_ID"

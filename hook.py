@@ -60,7 +60,7 @@ if event_name in ("Stop", "SubagentStop", "SessionEnd") and os.path.isfile(_MOSA
 try:
     if data:
         req = urllib.request.Request(
-            "http://127.0.0.1:47811/event", data=data, headers={"Content-Type": "application/json"}
+            "http://127.0.0.1:%s/event" % os.environ.get("RELAY_PORT", "47811"), data=data, headers={"Content-Type": "application/json"}
         )
         urllib.request.urlopen(req, timeout=0.5).read()
 except Exception:

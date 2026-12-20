@@ -1,0 +1,5 @@
+{
+  "tts": "windows",
+  "hotkeys": {"talk": "ctrl+alt+shift+f13", "dictate": "ctrl+alt+shift+f14", "stop": "ctrl+alt+shift+f15", "mute": "ctrl+alt+shift+f16"},
+  "projects": {}
+}
