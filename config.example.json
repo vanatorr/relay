@@ -57,7 +57,7 @@
     "min_utterance_ms": 250,
     "preroll_ms": 300,
     "max_utterance_sec": 60,
-    "echo_threshold": 0.8,
+    "echo_threshold": 0.7,
     "echo_barge_min_ms": 700,
     "loopback": null,
     "unnamed_to": "brain",
